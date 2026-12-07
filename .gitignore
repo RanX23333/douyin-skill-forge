@@ -1,0 +1,14 @@
+# Personal data & generated workspace outputs (never commit!)
+data/
+workspace/
+output/
+*.raw.json
+favorites.json
+favorites_*.json
+favorites_*.txt
+index.html
+obsidian-notes/
+.DS_Store
+__pycache__/
+*.pyc
+.env
