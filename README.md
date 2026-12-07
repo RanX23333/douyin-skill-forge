@@ -50,7 +50,7 @@ douyin-open-cli auth login
 将本仓库放到你的 AI Agent 技能目录（适用于 Antigravity / Codex / Claude Code / Cursor / Trae 等支持 Agent Skills 的客户端）：
 
 ```sh
-git clone https://github.com/<your-username>/douyin-skill-forge.git \
+git clone https://github.com/RanX23333/douyin-skill-forge.git \
   ~/.agents/skills/douyin-skill-forge
 ```
 
