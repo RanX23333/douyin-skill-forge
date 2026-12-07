@@ -1,21 +1,135 @@
 #!/usr/bin/env python3
 """Build local interactive HTML learning dashboard and Obsidian Markdown notes from curated JSON."""
 
+from __future__ import annotations
+
 import argparse
 import datetime
+import hashlib
+import html
 import json
 import os
 import re
+from collections import defaultdict, deque
+from pathlib import Path
+from urllib.parse import quote, urlsplit
 
 
-def slugify_filename(name: str, idx: int) -> str:
-    cleaned = re.sub(r"[^\w\u4e00-\u9fff-]+", "", name)
-    return f"{idx:02d}-{cleaned or '专题'}"
+def safe_url(value: str) -> str:
+    if not re.match(r"https?://", value, re.IGNORECASE) or re.search(r"[\s\\\x00-\x1f\x7f]", value):
+        return ""
+    try:
+        parsed = urlsplit(value)
+        if parsed.hostname:
+            # Accessing port also rejects malformed authorities such as example.org:bad.
+            _ = parsed.port
+            return value
+    except ValueError:
+        pass
+    return ""
+
+
+def normalize_items(items) -> list[dict]:
+    if not isinstance(items, list) or any(not isinstance(item, dict) for item in items):
+        raise ValueError("Curated JSON must be an array of objects")
+    normalized = []
+    for item in items:
+        fields = ("date", "type", "category", "title", "prompt", "raw_desc", "extra_label", "url", "extra_link")
+        clean = {field: item[field] if isinstance(item.get(field), str) else "" for field in fields}
+        clean["title"] = " ".join(clean["title"].split()) or "未命名收藏"
+        clean["category"] = " ".join(clean["category"].split()) or "未分类"
+        clean["type"] = clean["type"] or "视频"
+        clean["id"] = str(item["id"]) if type(item.get("id")) in (str, int) else ""
+        clean["short"] = item.get("short") is True
+        for field in ("points", "tools"):
+            values = item.get(field)
+            clean[field] = [v for v in values if isinstance(v, str)] if isinstance(values, list) else []
+        for field in ("url", "extra_link"):
+            clean[field] = safe_url(clean[field])
+        normalized.append(clean)
+    return normalized
+
+
+def script_json(value) -> str:
+    encoded = json.dumps(value, ensure_ascii=False)
+    escapes = {"<": r"\u003c", ">": r"\u003e", "&": r"\u0026", "\u2028": r"\u2028", "\u2029": r"\u2029"}
+    return encoded.translate(str.maketrans(escapes))
+
+
+def markdown_text(value: str) -> str:
+    return re.sub(r"([\\\x60*_{}\[\]()<>#+.!|:&=~\-$])", r"\\\1", " ".join(value.split()))
+
+
+def markdown_link(label: str, url: str) -> str:
+    destination = quote(url, safe=":/?#[]@!$&'()*+,;=%")
+    return f"[{markdown_text(label)}](<{html.escape(destination, quote=False)}>)"
+
+
+def stable_filename(category: str) -> str:
+    readable = re.sub(r"[^\w-]+", "-", category).strip("-")[:40] or "专题"
+    digest = hashlib.sha256(category.encode("utf-8")).hexdigest()[:16]
+    return f"专题-{readable}-{digest}"
+
+
+NOTE_BLOCK = re.compile(
+    r"^<!-- douyin-note:([0-9a-f]+(?:-\d+)?) -->\r?\n"
+    r"(.*?)^<!-- /douyin-note:\1 -->\r?\n", re.MULTILINE | re.DOTALL,
+)
+LEGACY_ITEM = re.compile(r"^## (.+)\r?$\n(?=日期：`[^\r\n]*` · 形式：)", re.MULTILINE)
+LEGACY_NOTE = re.compile(r"^\*\*我的实操笔记\*\*：\r?\n", re.MULTILINE)
+NOTE_PLACEHOLDER = "- \n"
+
+
+def read_category_notes(content: str):
+    notes = defaultdict(deque)
+    legacy_notes = defaultdict(deque)
+    if "source: douyin-skill-forge/category" in content.split("\n---", 1)[0]:
+        for match in NOTE_BLOCK.finditer(content):
+            notes[match[1]].append(match[2])
+    else:
+        items = list(LEGACY_ITEM.finditer(content))
+        for index, item in enumerate(items):
+            end = items[index + 1].start() if index + 1 < len(items) else len(content)
+            section = content[item.end():end]
+            marker = LEGACY_NOTE.search(section)
+            if marker:
+                body = re.sub(r"\r?\n\r?\n---(?:\r?\n)*\Z", "\n", section[marker.end():])
+                legacy_notes[item[1].rstrip("\r")].append(body)
+    return notes, legacy_notes
+
+
+def note_block(key: str, body: str) -> str:
+    if body and not body.endswith("\n"):
+        body += "\n"
+    return f"<!-- douyin-note:{key} -->\n{body}<!-- /douyin-note:{key} -->\n"
+
+
+def category_files(directory: Path) -> dict[str, Path]:
+    paths = {}
+    for path in sorted(directory.glob("[0-9][0-9]*-*.md")):
+        if path.is_symlink() or path.name == "00-总览索引.md":
+            continue
+        with path.open(encoding="utf-8", newline="") as stream:
+            match = re.match(
+                r"---\r?\ntitle: (.+?)\r?\nupdated: \d{4}-\d\d-\d\d\r?\ncount: \d+\r?\n"
+                r"(?:(source: douyin-skill-forge/category)\r?\n)?tags: \[抖音收藏, 知识整理\]\r?\n---",
+                stream.read(),
+            )
+        if match:
+            category = json.loads(match[1]) if match[2] else match[1]
+            if match[2] or category not in paths:
+                paths[category] = path
+    return paths
 
 
 def build_obsidian_notes(items: list[dict], notes_dir: str, today: str, total_scanned: int | None) -> list[str]:
-    os.makedirs(notes_dir, exist_ok=True)
-    categories = list(dict.fromkeys(it["category"] for it in items))
+    items = normalize_items(items)
+    directory = Path(notes_dir)
+    directory.mkdir(parents=True, exist_ok=True)
+    existing_paths = category_files(directory)
+    categories = defaultdict(list)
+    for item in items:
+        categories[item["category"]].append(item)
     written: list[str] = []
 
     scan_note = (
@@ -23,84 +137,93 @@ def build_obsidian_notes(items: list[dict], notes_dir: str, today: str, total_sc
         if total_scanned
         else f"共整理 **{len(items)} 条** 抖音学习收藏"
     )
+    index_path = directory / "00-总览索引.md"
+    if index_path.is_symlink() or (index_path.exists() and
+            not index_path.read_text(encoding="utf-8").startswith("---\ntitle: 抖音学习收藏知识库总览\n")):
+        raise ValueError(f"Cannot replace personal note {index_path}")
     index_lines = [
-        "---",
-        "title: 抖音学习收藏知识库总览",
-        f"updated: {today}",
-        "source: douyin-skill-forge",
-        "tags: [抖音收藏, AI学习, 知识库]",
-        "---",
-        "",
-        "# 抖音学习收藏知识库总览",
-        "",
-        f"> {scan_note}，按 {len(categories)} 个专题归档。",
-        "",
-        "## 专题目录",
-        "",
+        "---", "title: 抖音学习收藏知识库总览", f"updated: {today}",
+        "source: douyin-skill-forge", "tags: [抖音收藏, AI学习, 知识库]", "---", "",
+        "# 抖音学习收藏知识库总览", "",
+        f"> {scan_note}，按 {len(categories)} 个专题归档。", "", "## 专题目录", "",
     ]
 
-    for idx, cname in enumerate(categories, 1):
-        fname = slugify_filename(cname, idx)
-        c_items = [x for x in items if x["category"] == cname]
-        index_lines.append(f"- [[{fname}|{cname}]]（{len(c_items)} 条）")
-
+    for category, category_items in categories.items():
+        path = existing_paths.get(category, directory / f"{stable_filename(category)}.md")
+        count = len(category_items)
+        index_lines.append(f"- [[{path.stem}|{markdown_text(category)}]]（{count} 条）")
+        content = ""
+        if path.is_symlink():
+            raise ValueError(f"Cannot replace personal note {path}")
+        if path.exists():
+            with path.open(encoding="utf-8", newline="") as stream:
+                content = stream.read()
+            if category not in existing_paths and not (
+                content.startswith(f"---\ntitle: {json.dumps(category, ensure_ascii=False)}\n")
+                and "\nsource: douyin-skill-forge/category\n" in content.split("\n---", 1)[0]
+            ):
+                raise ValueError(f"Cannot replace personal note {path}")
+        notes, legacy_notes = read_category_notes(content)
         lines = [
-            "---",
-            f"title: {cname}",
-            f"updated: {today}",
-            f"count: {len(c_items)}",
-            "tags: [抖音收藏, 知识整理]",
-            "---",
-            "",
-            f"# {cname}",
-            "",
-            f"返回 [[00-总览索引]] · 共 **{len(c_items)} 条** 收藏",
-            "",
+            "---", f"title: {json.dumps(category, ensure_ascii=False)}", f"updated: {today}",
+            f"count: {count}", "source: douyin-skill-forge/category", "tags: [抖音收藏, 知识整理]",
+            "---", "", f"# {markdown_text(category)}", "",
+            f"返回 [[00-总览索引]] · 共 **{count} 条** 收藏", "",
         ]
-        for it in c_items:
-            lines.append(f"## {it['title']}")
-            meta = [
-                f"日期：`{it.get('date', '')}`",
-                f"形式：{it.get('type', '视频')}",
-                f"[打开原抖音]({it.get('url', '')})",
-            ]
-            if it.get("extra_link"):
-                meta.append(f"[{it.get('extra_label') or '相关链接'}]({it['extra_link']})")
-            if it.get("short"):
+        key_counts = defaultdict(int)
+        for item in category_items:
+            title = item["title"]
+            identity = item["id"] or item["url"] or title
+            key = hashlib.sha256(identity.encode("utf-8")).hexdigest()
+            key_counts[key] += 1
+            if key_counts[key] > 1:
+                key = f"{key}-{key_counts[key]}"
+            if notes[key]:
+                body = notes[key].popleft()
+            elif legacy_notes[title]:
+                body = legacy_notes[title].popleft()
+            else:
+                body = NOTE_PLACEHOLDER
+            lines.append(f"## {markdown_text(title)}")
+            meta = [f"日期：{markdown_text(item['date'])}", f"形式：{markdown_text(item['type'])}"]
+            if item["url"]:
+                meta.append(markdown_link("打开原抖音", item["url"]))
+            if item["extra_link"]:
+                meta.append(markdown_link(item["extra_label"] or "相关链接", item["extra_link"]))
+            if item["short"]:
                 meta.append("⚠️ 正文较短，细节建议回看原片")
             lines.append(" · ".join(meta))
-            if it.get("tools"):
-                lines.append("")
-                lines.append("**关键工具 / 概念**：" + " / ".join(f"`{t}`" for t in it["tools"]))
-            lines.append("")
-            lines.append("**核心知识点**：")
-            for p in it.get("points") or []:
-                lines.append(f"- {p}")
-            if it.get("prompt"):
-                lines.append("")
-                lines.append("> [!tip] 可直接复制的提示词")
-                lines.append(f"> {it['prompt']}")
-            lines.append("")
-            lines.append("**我的实操笔记**：")
-            lines.append("- ")
-            lines.append("")
-            lines.append("---")
-            lines.append("")
+            if item["tools"]:
+                lines += ["", "**关键工具 / 概念**：" + " / ".join(map(markdown_text, item["tools"]))]
+            if item["points"]:
+                lines += ["", "**核心知识点**：", *(f"- {markdown_text(p)}" for p in item["points"])]
+            if item["prompt"]:
+                lines += ["", "> [!tip] 收藏中的提示词"]
+                lines.extend(f"> {markdown_text(line)}" for line in item["prompt"].splitlines())
+            lines += ["", "**我的实操笔记**：", note_block(key, body), "---", ""]
 
-        out_md = os.path.join(notes_dir, f"{fname}.md")
-        with open(out_md, "w", encoding="utf-8") as f:
-            f.write("\n".join(lines))
-        written.append(out_md)
+        remaining = [(key, body) for key, bodies in notes.items() for body in bodies if body.strip() != "-"]
+        for title, bodies in legacy_notes.items():
+            for body in bodies:
+                if body.strip() != "-":
+                    key = hashlib.sha256(title.encode("utf-8")).hexdigest()
+                    remaining.append((key, f"### {markdown_text(title)}\n\n{body}"))
+        if remaining:
+            lines.extend(["## 已移出专题的实操笔记", ""])
+            lines.extend(note_block(key, body) for key, body in remaining)
 
-    index_path = os.path.join(notes_dir, "00-总览索引.md")
-    with open(index_path, "w", encoding="utf-8") as f:
-        f.write("\n".join(index_lines))
-    written.insert(0, index_path)
-    return written
+        with path.open("w", encoding="utf-8", newline="") as stream:
+            stream.write("\n".join(lines))
+        written.append(str(path))
+
+    index_path.write_text("\n".join(index_lines), encoding="utf-8")
+    return [str(index_path), *written]
 
 
 def build_html_dashboard(items: list[dict], html_path: str, today: str, title: str, subtitle: str) -> str:
+    items = normalize_items(items)
     categories = list(dict.fromkeys(it["category"] for it in items))
+    title, subtitle, today = map(html.escape, (title, subtitle, today))
     cat_cls_map = {cat: f"c{i % 6}" for i, cat in enumerate(categories)}
 
     html_doc = f"""<!DOCTYPE html>
@@ -204,54 +327,151 @@ def build_html_dashboard(items: list[dict], html_path: str, today: str, title: s
     <div class="grid" id="grid"></div>
   </div>
   <script>
-    const ITEMS = {json.dumps(items, ensure_ascii=False)};
-    const CAT_CLS = {json.dumps(cat_cls_map, ensure_ascii=False)};
-    let currentCat = "全部", keyword = "", onlyRich = false;
-    const categories = ["全部", ...Object.keys(CAT_CLS)];
-    const esc = s => (s || "").replace(/[&<>"]/g, c => ({{"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}}[c]));
-    function copyPrompt(idx, btn) {{
-      navigator.clipboard.writeText(ITEMS[idx].prompt).then(() => {{
-        btn.textContent = "已复制 ✓"; setTimeout(() => btn.textContent = "复制提示词", 1500);
-      }});
+    const ITEMS = {script_json(items)};
+    const CAT_CLS = new Map({script_json(list(cat_cls_map.items()))});
+    let currentCat = null, keyword = "", onlyRich = false;
+
+    function element(tag, className = "", value = "") {{
+      const node = document.createElement(tag);
+      node.className = className;
+      node.textContent = value;
+      return node;
     }}
+
+    function legacyCopy(value) {{
+      const field = element("textarea");
+      field.value = value;
+      field.readOnly = true;
+      field.style.position = "fixed";
+      field.style.opacity = "0";
+      const previous = document.activeElement;
+      document.body.append(field);
+      field.select();
+      try {{
+        return document.execCommand("copy");
+      }} catch {{
+        return false;
+      }} finally {{
+        field.remove();
+        previous?.focus();
+      }}
+    }}
+
+    async function copyPrompt(value, button) {{
+      let copied = false;
+      if (location.protocol !== "file:" && navigator.clipboard?.writeText) {{
+        try {{
+          await navigator.clipboard.writeText(value);
+          copied = true;
+        }} catch {{
+          copied = legacyCopy(value);
+        }}
+      }} else {{
+        copied = legacyCopy(value);
+      }}
+      button.textContent = copied ? "已复制 ✓" : "复制失败，请手动选取";
+      clearTimeout(button.resetLabel);
+      button.resetLabel = setTimeout(() => button.textContent = "复制提示词", 2500);
+    }}
+
     function renderTabs() {{
-      const el = document.getElementById("tabs");
-      el.innerHTML = categories.map(cat => {{
-        const count = cat === "全部" ? ITEMS.length : ITEMS.filter(i => i.category === cat).length;
-        return `<button class="tab ${{cat === currentCat ? 'active' : ''}}" data-cat="${{esc(cat)}}">${{esc(cat)}} <span class="count">${{count}}</span></button>`;
-      }}).join("");
-      el.querySelectorAll(".tab").forEach(b => {{ b.onclick = () => {{ currentCat = b.dataset.cat; renderTabs(); renderGrid(); }}; }});
+      const tabs = document.getElementById("tabs");
+      tabs.replaceChildren();
+      for (const category of [null, ...CAT_CLS.keys()]) {{
+        const count = category === null ? ITEMS.length : ITEMS.filter(item => item.category === category).length;
+        const button = element("button", "tab", category ?? "全部");
+        button.classList.toggle("active", category === currentCat);
+        button.append(element("span", "count", count));
+        button.addEventListener("click", () => {{
+          currentCat = category;
+          renderTabs();
+          renderGrid();
+        }});
+        tabs.append(button);
+      }}
     }}
+
+    function addLink(parent, url, label, style) {{
+      if (!url) return;
+      const link = element("a", "btn " + style, label);
+      link.href = url;
+      link.target = "_blank";
+      link.rel = "noopener noreferrer";
+      parent.append(link);
+    }}
+
+    function renderCard(item) {{
+      const card = element("article", "card");
+      const meta = element("div", "card-meta");
+      meta.append(
+        element("span", "cat-badge " + CAT_CLS.get(item.category), item.category),
+        element("span", "", [item.date, item.type].filter(Boolean).join(" · "))
+      );
+      const points = element("ul", "points");
+      for (const point of item.points) points.append(element("li", "", point));
+      card.append(meta, element("div", "card-title", item.title), points);
+
+      if (item.prompt) {{
+        const box = element("div", "prompt-box");
+        const heading = element("div", "prompt-head");
+        const copy = element("button", "copy-btn", "复制提示词");
+        copy.addEventListener("click", () => copyPrompt(item.prompt, copy));
+        heading.append(element("span", "", "💡 收藏中的提示词"), copy);
+        const prompt = element("div", "", item.prompt);
+        prompt.style.whiteSpace = "pre-wrap";
+        box.append(heading, prompt);
+        card.append(box);
+      }}
+
+      const tools = element("div", "tools");
+      for (const tool of item.tools) tools.append(element("span", "tool-pill", "✦ " + tool));
+      if (item.short) tools.append(element("span", "short-pill", "简短文案·可看原片"));
+      if (tools.childElementCount) card.append(tools);
+
+      if (item.raw_desc) {{
+        const details = element("details", "raw-desc");
+        details.append(element("summary", "", "查看原始正文文案"), element("p", "", item.raw_desc));
+        card.append(details);
+      }}
+
+      const actions = element("div", "actions");
+      addLink(actions, item.extra_link, item.extra_label || "直达链接", "btn-ghost");
+      addLink(actions, item.url, "打开原抖音 ↗", "btn-primary");
+      if (actions.childElementCount) {{
+        const footer = element("div", "card-footer");
+        footer.append(actions);
+        card.append(footer);
+      }}
+      return card;
+    }}
+
     function renderGrid() {{
       const grid = document.getElementById("grid");
-      const q = keyword.trim().toLowerCase();
-      const filtered = ITEMS.map((item, idx) => ({{ item, idx }})).filter(({{ item }}) => {{
-        if (currentCat !== "全部" && item.category !== currentCat) return false;
+      const query = keyword.trim().toLowerCase();
+      const filtered = ITEMS.filter(item => {{
+        if (currentCat !== null && item.category !== currentCat) return false;
         if (onlyRich && !item.prompt && !item.extra_link) return false;
-        if (!q) return true;
-        return [item.title, item.category, ...(item.points||[]), ...(item.tools||[]), item.prompt, item.raw_desc].join(" ").toLowerCase().includes(q);
+        return [item.title, item.category, ...item.points, ...item.tools, item.prompt, item.raw_desc]
+          .join(" ").toLowerCase().includes(query);
       }});
-      if (!filtered.length) {{ grid.innerHTML = `<div class="empty">没有匹配的知识点，换个关键词或取消筛选试试～</div>`; return; }}
-      grid.innerHTML = filtered.map(({{ item, idx }}) => `
-        <article class="card">
-          <div class="card-meta">
-            <span class="cat-badge ${{CAT_CLS[item.category] || 'c5'}}">${{esc(item.category)}}</span>
-            <span>${{esc(item.date)}} · ${{esc(item.type || '视频')}}</span>
-          </div>
-          <div class="card-title">${{esc(item.title)}}</div>
-          <ul class="points">${{(item.points||[]).map(p => `<li>${{esc(p)}}</li>`).join("")}}</ul>
-          ${{item.prompt ? `<div class="prompt-box"><div class="prompt-head"><span>💡 可直接复制的提示词</span><button class="copy-btn" onclick="copyPrompt(${{idx}}, this)">复制提示词</button></div><div>${{esc(item.prompt)}}</div></div>` : ""}}
-          <div class="tools">${{(item.tools||[]).map(t => `<span class="tool-pill">✦ ${{esc(t)}}</span>`).join("")}}${{item.short ? `<span class="short-pill">简短文案·可看原片</span>` : ""}}</div>
-          ${{item.raw_desc ? `<details class="raw-desc"><summary>查看原始正文文案</summary><p>${{esc(item.raw_desc)}}</p></details>` : ""}}
-          <div class="card-footer"><div class="actions">
-            ${{item.extra_link ? `<a class="btn btn-ghost" href="${{esc(item.extra_link)}}" target="_blank" rel="noopener">${{esc(item.extra_label || "直达链接")}}</a>` : ""}}
-            ${{item.url ? `<a class="btn btn-primary" href="${{esc(item.url)}}" target="_blank" rel="noopener">打开原抖音 ↗</a>` : ""}}
-          </div></div>
-        </article>`).join("");
+      grid.replaceChildren();
+      if (!filtered.length) {{
+        grid.append(element("div", "empty", ITEMS.length ? "没有匹配的知识点" : "暂无收藏"));
+        return;
+      }}
+      for (const item of filtered) grid.append(renderCard(item));
     }}
-    document.getElementById("search").addEventListener("input", e => {{ keyword = e.target.value; renderGrid(); }});
-    document.getElementById("promptFilter").addEventListener("click", e => {{ onlyRich = !onlyRich; e.currentTarget.classList.toggle("active", onlyRich); renderGrid(); }});
-    renderTabs(); renderGrid();
+    document.getElementById("search").addEventListener("input", event => {{
+      keyword = event.target.value;
+      renderGrid();
+    }});
+    document.getElementById("promptFilter").addEventListener("click", event => {{
+      onlyRich = !onlyRich;
+      event.currentTarget.classList.toggle("active", onlyRich);
+      renderGrid();
+    }});
+    renderTabs();
+    renderGrid();
   </script>
 </body>
 </html>
@@ -272,6 +492,8 @@ def main() -> int:
 
     with open(args.input, "r", encoding="utf-8") as f:
         items = json.load(f)
+    if not isinstance(items, list) or any(not isinstance(item, dict) for item in items):
+        parser.error("Curated JSON must be an array of objects")
 
     today = datetime.datetime.now().strftime("%Y-%m-%d")
     subtitle = (
